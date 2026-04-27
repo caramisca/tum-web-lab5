@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""go2web — HTTP/HTTPS fetch + HTML-to-text parser."""
+"""go2web — command-line HTTP client over raw TCP/TLS sockets."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import sys
 from html.parser import HTMLParser as _Base
 from urllib.parse import urljoin, urlparse
 
-VERSION        = "0.4"
+VERSION        = "0.5"
 SOCKET_TIMEOUT = 15
 MAX_REDIRECTS  = 10
 
@@ -196,13 +196,42 @@ def html_to_text(html: str) -> str:
     return p.get_text()
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python go2web.py <URL>")
-        sys.exit(1)
-    url = sys.argv[1]
+# ── CLI ───────────────────────────────────────────────────────
+
+def cmd_help() -> None:
+    print(f"""go2web v{VERSION}
+
+USAGE
+  go2web -h         Show this help
+  go2web -u <URL>   Fetch URL and print the response body
+""")
+
+
+def cmd_fetch(url: str) -> None:
     if not re.match(r"https?://", url, re.I):
         url = "https://" + url
-    result = fetch(url)
-    print(f"HTTP {result['status']} {result['reason']}")
-    print(result["body"])
+    try:
+        resp = fetch(url)
+    except Exception as exc:
+        sys.exit(f"Error: {exc}")
+    print(f"HTTP {resp['status']} {resp['reason']}")
+    print(f"URL : {resp['url']}")
+    print("-" * 72)
+    print(resp["body"])
+
+
+def main() -> None:
+    argv = sys.argv[1:]
+    if not argv or "-h" in argv:
+        cmd_help()
+        return
+    flag, *rest = argv
+    if flag == "-u" and rest:
+        cmd_fetch(" ".join(rest))
+    else:
+        print("Unknown arguments. Run  go2web -h", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
