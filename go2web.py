@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""go2web — HTTP/HTTPS over raw TCP/TLS sockets, with redirect following."""
+"""go2web — HTTP/HTTPS fetch + HTML-to-text parser."""
 
 from __future__ import annotations
 
@@ -7,9 +7,10 @@ import re
 import socket
 import ssl
 import sys
+from html.parser import HTMLParser as _Base
 from urllib.parse import urljoin, urlparse
 
-VERSION        = "0.3"
+VERSION        = "0.4"
 SOCKET_TIMEOUT = 15
 MAX_REDIRECTS  = 10
 
@@ -89,7 +90,6 @@ def _parse_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
 
 
 def fetch(url: str, _hops: int = 0) -> dict:
-    """Fetch *url*, following redirects up to MAX_REDIRECTS times."""
     if _hops > MAX_REDIRECTS:
         raise RuntimeError(f"Too many redirects (max {MAX_REDIRECTS})")
 
@@ -134,7 +134,6 @@ def fetch(url: str, _hops: int = 0) -> dict:
     resp = dict(status=code, reason=reason, headers=hdrs,
                 content_type=ct, body=body, url=url)
 
-    # Follow 3xx redirects
     if code in (301, 302, 303, 307, 308):
         loc = hdrs.get("location", "").strip()
         if loc:
@@ -147,6 +146,54 @@ def fetch(url: str, _hops: int = 0) -> dict:
             return fetch(loc, _hops=_hops + 1)
 
     return resp
+
+
+# ── HTML → plain text ─────────────────────────────────────────
+
+class _TextExtractor(_Base):
+    _SKIP  = frozenset(["script","style","noscript","svg","canvas",
+                        "iframe","head","template","object"])
+    _BLOCK = frozenset(["p","div","h1","h2","h3","h4","h5","h6",
+                        "li","dt","dd","tr","td","th","article","section",
+                        "header","footer","main","nav","aside","ul","ol",
+                        "blockquote","pre","figure","figcaption","table",
+                        "thead","tbody","tfoot","caption","br","hr"])
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.buf: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        t = tag.lower()
+        if t in self._SKIP:
+            self._skip_depth += 1
+        if self._skip_depth == 0 and t in self._BLOCK:
+            self.buf.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP:
+            self._skip_depth = max(0, self._skip_depth - 1)
+        if self._skip_depth == 0 and t in self._BLOCK:
+            self.buf.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self.buf.append(data)
+
+    def get_text(self) -> str:
+        s = "".join(self.buf)
+        s = re.sub(r"[ \t]+", " ", s)
+        s = re.sub(r"\n[ \t]+", "\n", s)
+        s = re.sub(r"\n{3,}", "\n\n", s)
+        return "\n".join(ln for ln in s.splitlines() if ln.strip())
+
+
+def html_to_text(html: str) -> str:
+    p = _TextExtractor()
+    p.feed(html)
+    return p.get_text()
 
 
 if __name__ == "__main__":
