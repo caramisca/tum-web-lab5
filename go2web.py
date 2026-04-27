@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""go2web — HTTP/HTTPS over raw TCP/TLS sockets."""
+"""go2web — HTTP/HTTPS over raw TCP/TLS sockets, with redirect following."""
 
 from __future__ import annotations
 
@@ -7,10 +7,11 @@ import re
 import socket
 import ssl
 import sys
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
-VERSION        = "0.2"
+VERSION        = "0.3"
 SOCKET_TIMEOUT = 15
+MAX_REDIRECTS  = 10
 
 _REQ_TEMPLATE = (
     "{method} {path} HTTP/1.1\r\n"
@@ -39,7 +40,6 @@ def _open_socket(host: str, port: int, tls: bool) -> socket.socket:
 
 
 def _recv_all(sock: socket.socket) -> bytes:
-    """Read until the server closes the connection (Connection: close)."""
     buf = bytearray()
     try:
         while True:
@@ -53,7 +53,6 @@ def _recv_all(sock: socket.socket) -> bytes:
 
 
 def _unchunk(data: bytes) -> bytes:
-    """Decode HTTP chunked transfer-encoding."""
     out, pos = bytearray(), 0
     while pos < len(data):
         nl = data.find(b"\r\n", pos)
@@ -89,8 +88,11 @@ def _parse_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
     return code, reason, hdrs
 
 
-def fetch(url: str) -> dict:
-    """Fetch *url* over a raw TCP or TLS socket."""
+def fetch(url: str, _hops: int = 0) -> dict:
+    """Fetch *url*, following redirects up to MAX_REDIRECTS times."""
+    if _hops > MAX_REDIRECTS:
+        raise RuntimeError(f"Too many redirects (max {MAX_REDIRECTS})")
+
     pu = urlparse(url)
     scheme = pu.scheme.lower()
     if scheme not in ("http", "https"):
@@ -129,8 +131,22 @@ def fetch(url: str) -> dict:
     except (LookupError, UnicodeDecodeError):
         body = body_bytes.decode("utf-8", errors="replace")
 
-    return dict(status=code, reason=reason, headers=hdrs,
+    resp = dict(status=code, reason=reason, headers=hdrs,
                 content_type=ct, body=body, url=url)
+
+    # Follow 3xx redirects
+    if code in (301, 302, 303, 307, 308):
+        loc = hdrs.get("location", "").strip()
+        if loc:
+            if loc.startswith("//"):
+                loc = scheme + ":" + loc
+            elif loc.startswith("/"):
+                loc = f"{scheme}://{pu.netloc}{loc}"
+            elif not loc.lower().startswith("http"):
+                loc = urljoin(url, loc)
+            return fetch(loc, _hops=_hops + 1)
+
+    return resp
 
 
 if __name__ == "__main__":
