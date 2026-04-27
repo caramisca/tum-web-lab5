@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""go2web — HTTP/HTTPS CLI with search support (DuckDuckGo Lite parser)."""
+"""go2web — HTTP/HTTPS CLI with disk-based response cache."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
 import socket
 import ssl
 import sys
+import time
 from html.parser import HTMLParser as _Base
 from urllib.parse import quote_plus, unquote_plus, urljoin, urlparse
 
-VERSION        = "0.6"
+VERSION        = "0.7"
 SOCKET_TIMEOUT = 15
 MAX_REDIRECTS  = 10
+CACHE_TTL      = 3600
+CACHE_DIR      = os.path.join(os.path.expanduser("~"), ".go2web_cache")
 
 _REQ_TEMPLATE = (
     "{method} {path} HTTP/1.1\r\n"
@@ -27,6 +33,38 @@ _REQ_TEMPLATE = (
     "\r\n"
 )
 
+
+# ── Disk cache ────────────────────────────────────────────────
+
+def _cache_key(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def cache_get(url: str) -> dict | None:
+    path = os.path.join(CACHE_DIR, _cache_key(url) + ".json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            entry = json.load(fh)
+        if time.time() - entry.get("ts", 0) <= CACHE_TTL:
+            return entry.get("resp")
+    except Exception:
+        pass
+    return None
+
+
+def cache_put(url: str, resp: dict) -> None:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, _cache_key(url) + ".json")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": time.time(), "resp": resp}, fh)
+    except Exception:
+        pass
+
+
+# ── TCP / TLS fetch ───────────────────────────────────────────
 
 def _open_socket(host: str, port: int, tls: bool) -> socket.socket:
     raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -90,6 +128,10 @@ def _parse_headers(raw: bytes) -> tuple[int, str, dict[str, str]]:
 
 
 def fetch(url: str, _hops: int = 0) -> dict:
+    hit = cache_get(url)
+    if hit is not None:
+        return hit
+
     if _hops > MAX_REDIRECTS:
         raise RuntimeError(f"Too many redirects (max {MAX_REDIRECTS})")
 
@@ -145,6 +187,8 @@ def fetch(url: str, _hops: int = 0) -> dict:
                 loc = urljoin(url, loc)
             return fetch(loc, _hops=_hops + 1)
 
+    if code == 200:
+        cache_put(url, resp)
     return resp
 
 
@@ -278,8 +322,6 @@ def search_duckduckgo(term: str) -> list[dict]:
     return results
 
 
-# ── Text-wrapping helper ──────────────────────────────────────
-
 def _wrap(text: str, width: int, indent: str = "    ") -> list[str]:
     words = text.split()
     lines: list[str] = []
@@ -298,12 +340,17 @@ def _wrap(text: str, width: int, indent: str = "    ") -> list[str]:
 # ── CLI ───────────────────────────────────────────────────────
 
 def cmd_help() -> None:
-    print(f"""go2web v{VERSION}
+    print(f"""go2web v{VERSION}  — HTTP client over raw TCP/TLS sockets
 
 USAGE
   go2web -h              Show this help
   go2web -u <URL>        Fetch URL and print the response body
   go2web -s <term ...>   Search DuckDuckGo, list top 10 results
+
+FEATURES
+  * HTTP & HTTPS via raw TCP sockets
+  * Redirect following   (301 302 303 307 308)
+  * Disk cache           (~/.go2web_cache/  TTL {CACHE_TTL // 3600} h)
 """)
 
 
