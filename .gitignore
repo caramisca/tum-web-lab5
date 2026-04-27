@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+.go2web_cache/
+.go2web_search.json
+setup_git.py
