@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""go2web — command-line HTTP client over raw TCP/TLS sockets."""
+"""go2web — HTTP/HTTPS CLI with search support (DuckDuckGo Lite parser)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ import socket
 import ssl
 import sys
 from html.parser import HTMLParser as _Base
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote_plus, unquote_plus, urljoin, urlparse
 
-VERSION        = "0.5"
+VERSION        = "0.6"
 SOCKET_TIMEOUT = 15
 MAX_REDIRECTS  = 10
 
@@ -196,14 +196,114 @@ def html_to_text(html: str) -> str:
     return p.get_text()
 
 
+# ── DuckDuckGo Lite parser ────────────────────────────────────
+
+class _DDGParser(_Base):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict] = []
+        self._cur:   dict | None = None
+        self._in_link  = False
+        self._in_snip  = False
+        self._skip     = 0
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        a = dict(attrs)
+        t = tag.lower()
+        if t in ("script", "style"):
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if t == "a" and "result-link" in a.get("class", ""):
+            href = a.get("href", "")
+            m = re.search(r"uddg=([^&]+)", href)
+            if m:
+                href = unquote_plus(m.group(1))
+            self._cur     = {"title": "", "url": href, "snippet": ""}
+            self._in_link = True
+            return
+        if t == "td" and "result-snippet" in a.get("class", "") and self._cur:
+            self._in_snip = True
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style"):
+            self._skip = max(0, self._skip - 1)
+            return
+        if t == "a":
+            self._in_link = False
+        if t == "td" and self._in_snip:
+            self._in_snip = False
+            if self._cur and self._cur["url"].startswith("http"):
+                self.results.append(self._cur)
+            self._cur = None
+
+    def handle_data(self, data: str) -> None:
+        if self._skip:
+            return
+        if self._in_link and self._cur is not None:
+            self._cur["title"] += data
+        elif self._in_snip and self._cur is not None:
+            self._cur["snippet"] += data
+
+    def top(self, n: int = 10) -> list[dict]:
+        return self.results[:n]
+
+
+def _regex_fallback(html: str) -> list[dict]:
+    results: list[dict] = []
+    seen: set[str] = set()
+    for m in re.finditer(
+        r'<a[^>]+href=["\'](https?://[^"\'>]+)["\'][^>]*>\s*([^<]{3,100})\s*</a>',
+        html, re.I | re.S,
+    ):
+        url, title = m.group(1), m.group(2).strip()
+        if url not in seen and "duckduckgo.com" not in url:
+            seen.add(url)
+            results.append({"title": title, "url": url, "snippet": ""})
+    return results[:10]
+
+
+def search_duckduckgo(term: str) -> list[dict]:
+    url  = "https://lite.duckduckgo.com/lite/?q=" + quote_plus(term)
+    resp = fetch(url)
+    if resp["status"] != 200:
+        raise RuntimeError(f"Search request failed: HTTP {resp['status']}")
+    parser = _DDGParser()
+    parser.feed(resp["body"])
+    results = parser.top(10)
+    if not results:
+        results = _regex_fallback(resp["body"])
+    return results
+
+
+# ── Text-wrapping helper ──────────────────────────────────────
+
+def _wrap(text: str, width: int, indent: str = "    ") -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    line:  list[str] = []
+    for word in words:
+        if line and sum(len(x) + 1 for x in line) + len(word) > width:
+            lines.append(indent + " ".join(line))
+            line = [word]
+        else:
+            line.append(word)
+    if line:
+        lines.append(indent + " ".join(line))
+    return lines
+
+
 # ── CLI ───────────────────────────────────────────────────────
 
 def cmd_help() -> None:
     print(f"""go2web v{VERSION}
 
 USAGE
-  go2web -h         Show this help
-  go2web -u <URL>   Fetch URL and print the response body
+  go2web -h              Show this help
+  go2web -u <URL>        Fetch URL and print the response body
+  go2web -s <term ...>   Search DuckDuckGo, list top 10 results
 """)
 
 
@@ -220,6 +320,25 @@ def cmd_fetch(url: str) -> None:
     print(resp["body"])
 
 
+def cmd_search(term: str) -> None:
+    print(f"Searching: {term!r}\n")
+    try:
+        results = search_duckduckgo(term)
+    except Exception as exc:
+        sys.exit(f"Search error: {exc}")
+    if not results:
+        print("No results found.")
+        return
+    for i, r in enumerate(results, 1):
+        title   = r["title"].strip() or "(no title)"
+        snippet = r["snippet"].strip()
+        print(f"{i:>2}. {title}")
+        print(f"    {r['url']}")
+        if snippet:
+            print("\n".join(_wrap(snippet, 72)[:2]))
+        print()
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if not argv or "-h" in argv:
@@ -228,6 +347,8 @@ def main() -> None:
     flag, *rest = argv
     if flag == "-u" and rest:
         cmd_fetch(" ".join(rest))
+    elif flag == "-s" and rest:
+        cmd_search(" ".join(rest))
     else:
         print("Unknown arguments. Run  go2web -h", file=sys.stderr)
         sys.exit(1)
